@@ -1,6 +1,8 @@
--- Misty Auto Day/Night v1.11
+-- Misty Auto Day/Night v1.12
 -- Paste this entire file into Potassium and execute once.
--- Runs automatically. F8 or the on-screen button pauses/resumes.
+-- Runs automatically. F8 pauses Misty, F5 returns to the configured private lobby.
+-- Includes Party Manager: saved invite list, 1-second invites, and Join Server ID.
+-- Auto Join ID defaults to CFFW-F2AF; disable it in Party if not needed.
 -- Fluent UI: Left Ctrl minimizes. Settings auto-save per account.
 -- Party size (1-6), lobby wait (0-180s), and target server are editable in Settings.
 -- Chooses Melosocuteeee Server in the lobby chooser. Missing target retries every 10s.
@@ -39,13 +41,12 @@ end
 
 local source = [====[
 -- Misty Village automation. Uses the two routes recorded by the user.
-local VERSION = "1.11"
+local VERSION = "1.12"
 local RETRY_SECONDS = 10
 local REQUIRED_PARTY_SIZE = 6
 local LOBBY_WAIT_SECONDS = 60
 local LOBBY_SERVER_NAME = "Melosocuteeee Server"
 local WORKER_FILE = "MistyAuto_worker_v1.lua"
-local ENABLED_FILE = "MistyAuto_enabled_v2.txt"
 local NIGHT_FILE = "MistyAuto_night_at_v2.txt"
 local LOBBY_PLACE = 8304191830
 local MATCH_PLACE = 8349889591
@@ -80,6 +81,7 @@ while not player do
     player = Players.LocalPlayer
 end
 local playerGui = player:WaitForChild("PlayerGui")
+local ENABLED_FILE = "MistyAuto_enabled_v3_" .. tostring(player.UserId) .. ".txt"
 local SETTINGS_FILE = "MistyAuto_settings_" .. tostring(player.UserId) .. ".txt"
 local function validateSettings(count, seconds, server)
     count, seconds = tonumber(count), tonumber(seconds)
@@ -128,6 +130,8 @@ local state = {
     retryAfter = 0,
 }
 env.MistyAuto = state
+local enabledRead, enabledText = pcall(readfile, ENABLED_FILE)
+if enabledRead and enabledText == "0" then state.enabled = false end
 local loadedDeadline, savedDeadline = pcall(readfile, NIGHT_FILE)
 if loadedDeadline then state.nightAt = tonumber(savedDeadline) end
 local oldControls = playerGui:FindFirstChild("MistyAutoControls")
@@ -154,7 +158,7 @@ toggle.BackgroundColor3 = Color3.fromRGB(58, 64, 83)
 toggle.TextColor3 = Color3.new(1, 1, 1)
 toggle.Font = Enum.Font.Gotham
 toggle.TextSize = 14
-toggle.Text = "Pause (F8)"
+toggle.Text = state.enabled and "Pause (F8)" or "Resume (F8)"
 toggle.Parent = screen
 
 local function report(message)
@@ -220,17 +224,14 @@ local function retry(reason)
 end
 
 local queuedCode = string.format([[
-local ok, enabled = pcall(readfile, %q)
-if ok and enabled == "1" then
-    local loaded, source = pcall(readfile, %q)
-    if loaded then
-        local run, reason = loadstring(source)
-        if run then run() else warn("[MistyAuto] " .. tostring(reason)) end
-    else
-        warn("[MistyAuto] Cannot read worker: " .. tostring(source))
-    end
+local loaded, source = pcall(readfile, %q)
+if loaded then
+    local run, reason = loadstring(source)
+    if run then run() else warn("[MistyAuto] " .. tostring(reason)) end
+else
+    warn("[MistyAuto] Cannot read worker: " .. tostring(source))
 end
-]], ENABLED_FILE, WORKER_FILE)
+]], WORKER_FILE)
 local queueRegistered = false
 local function ensureQueued()
     if queueRegistered then return true end
@@ -250,12 +251,15 @@ table.insert(state.connections, Input.InputBegan:Connect(function(key, processed
     if not processed and not Input:GetFocusedTextBox()
         and key.KeyCode == Enum.KeyCode.F8 then
         state.setEnabled(not state.enabled)
+    elseif not processed and not Input:GetFocusedTextBox() and key.KeyCode == Enum.KeyCode.F5 then
+        if state.startManual then state.startManual("return") end
     end
 end))
 table.insert(state.connections, player.OnTeleport:Connect(function(teleportState)
     if teleportState == Enum.TeleportState.Failed then
         state.teleporting = false
         state.resultAction = nil
+        if state.teleportFailed then state.teleportFailed() end
         retry("Teleport failed")
     else
         state.teleporting = true
@@ -338,8 +342,8 @@ local function portalMode(view, button)
     return stageMode(view, root) or stageMode(view)
 end
 
-local function clickGui(object)
-    if not state.enabled or state.teleporting or not visible(object) then return false end
+local function clickGui(object, manual)
+    if (not state.enabled and not manual) or state.teleporting or not visible(object) then return false end
     if object.AbsoluteSize.X <= 0 or object.AbsoluteSize.Y <= 0 then return false end
     local center = object.AbsolutePosition + object.AbsoluteSize / 2 + GuiService:GetGuiInset()
     local x, y = math.round(center.X), math.round(center.Y)
@@ -685,6 +689,312 @@ local function matchStep(view)
     end
 end
 
+-- Integrated from the supplied Party Manager and F5 return scripts.
+local PARTY_FILE = "AA_HubParty_" .. tostring(player.UserId) .. ".txt"
+local JOIN_FILE = "AA_HubJoin_" .. tostring(player.UserId) .. ".txt"
+if env.AA_F5_Return then pcall(function() env.AA_F5_Return:Disconnect() end) env.AA_F5_Return = nil end
+if _G.AA_PartyManager then
+    _G.AA_PartyManager.running = false
+    if _G.AA_PartyManager.gui then pcall(function() _G.AA_PartyManager.gui:Destroy() end) end
+end
+local party = {running=true, names={}, auto=true, autoJoin=true, serverId="CFFW-F2AF",
+    history={}, inFlight={}, attempts=0, status="Ready", nextJoinAt=os.clock()+3}
+state.party = party
+_G.AA_PartyManager = party
+
+local function cleanName(value)
+    return tostring(value or ""):lower():gsub("%s+", ""):gsub("^@", "")
+end
+local function parseNames(value)
+    local names, seen = {}, {}
+    for item in tostring(value or ""):gmatch("[^,;\r\n]+") do
+        local name = cleanName(item)
+        if #name < 3 or #name > 20 or not name:match("^[%w_]+$") then
+            return nil, "Invalid Roblox username: " .. name
+        end
+        if not seen[name] then seen[name]=true names[#names+1]=name end
+    end
+    return names
+end
+local function validServerId(value)
+    local id = tostring(value or ""):upper():gsub("%s+", "")
+    if not id:match("^[A-Z0-9]+%-[A-Z0-9]+$") or #id > 80 then return nil end
+    return id
+end
+local function partyReport(message)
+    party.status = message
+    if state.refreshPartyUI then pcall(state.refreshPartyUI) end
+end
+local function loadParty()
+    local ok, text = pcall(readfile, PARTY_FILE)
+    if ok and type(text)=="string" then
+        local auto, join, id, names = text:match("^([01])\n([01])\n([^\n]+)\n(.*)$")
+        local parsed = names and parseNames(names)
+        id = validServerId(id)
+        if parsed and id then
+            party.names, party.auto, party.autoJoin, party.serverId = parsed, auto=="1", join=="1", id
+            return
+        end
+    end
+    -- Import the existing Party Manager file once; new saves are per account.
+    local legacyOK, legacy = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(readfile("AA_PartyManager_v2.json"))
+    end)
+    if legacyOK and type(legacy)=="table" then
+        local names = {}
+        for _, name in ipairs(type(legacy.names)=="table" and legacy.names or {}) do
+            if type(name)=="string" then
+                local parsed = parseNames(name)
+                if parsed and #parsed==1 then names[#names+1]=parsed[1] end
+            end
+        end
+        party.names = parseNames(table.concat(names, ",")) or {}
+        party.serverId = validServerId(legacy.serverId) or party.serverId
+        if type(legacy.auto)=="boolean" then party.auto=legacy.auto end
+        if type(legacy.autoJoin)=="boolean" then party.autoJoin=legacy.autoJoin end
+    end
+end
+loadParty()
+local joinedRead, joinedId = pcall(readfile, JOIN_FILE)
+party.joinSent = joinedRead and joinedId==party.serverId
+
+function state.updateParty(namesText, auto, autoJoin, serverId)
+    if not state.running then return false, "Stopped" end
+    local names, err = parseNames(namesText)
+    local id = validServerId(serverId)
+    if not names then return false, err end
+    if not id then return false, "Invalid Server ID (example CFFW-F2AF)" end
+    if type(auto)~="boolean" or type(autoJoin)~="boolean" then return false, "Invalid toggle" end
+    local ok, reason = pcall(writefile, PARTY_FILE,
+        (auto and "1" or "0") .. "\n" .. (autoJoin and "1" or "0") .. "\n" .. id .. "\n" .. table.concat(names, ","))
+    if not ok then return false, tostring(reason) end
+    local cancelJoin = id~=party.serverId or (party.autoJoin and not autoJoin)
+    if id~=party.serverId or (autoJoin and not party.autoJoin) then
+        local cleared, clearError = pcall(writefile, JOIN_FILE, "")
+        if not cleared then return false, tostring(clearError) end
+        party.joinSent, party.nextJoinAt = false, os.clock()+3
+    end
+    party.names, party.auto, party.autoJoin, party.serverId = names, auto, autoJoin, id
+    if cancelJoin and state.manual and state.manual.kind=="join" then state.cancelManual() end
+    partyReport("Saved " .. #names .. " usernames")
+    return true
+end
+
+local function path(root, ...)
+    for _, name in ipairs({...}) do root = root and root:FindFirstChild(name) end
+    return root
+end
+local function memberJoined(target)
+    local members = path(playerGui, "PartyUI", "Main", "Members")
+    if members then
+        for _, frame in ipairs(members:GetChildren()) do
+            local icon = path(frame, "Main", "PlayerIcon")
+            if icon and tonumber(icon.Image:match("[?&]id=(%d+)"))==target.UserId then return true end
+        end
+    end
+    local scroll = path(playerGui, "PartyInviteList", "grid", "List", "Outer", "Scroll")
+    if scroll then
+        for _, row in ipairs(scroll:GetChildren()) do
+            local label = row:FindFirstChild("UserName")
+            local joined = path(row, "Options", "Joined")
+            if label and joined and cleanName(label.Text)==cleanName(target.Name) and joined.Visible then return true end
+        end
+    end
+    return false
+end
+function state.inviteNow()
+    if not state.running or not party.running or state.teleporting
+        or (state.manual and not state.manual.waitingParty) then return end
+    local remote = path(game:GetService("ReplicatedStorage"), "endpoints", "client_to_server", "party_invite")
+    if not remote or not remote:IsA("RemoteFunction") then partyReport("party_invite unavailable") return end
+    local online = {}
+    for _, p in ipairs(Players:GetPlayers()) do online[cleanName(p.Name)] = p end
+    for _, name in ipairs(party.names) do
+        local target = online[name]
+        if target and target~=player and not party.inFlight[name] and not memberJoined(target)
+            and os.clock()-(party.history[name] or -math.huge)>=1 then
+            party.history[name], party.inFlight[name] = os.clock(), true
+            task.spawn(function()
+                if state.running and party.running and not state.teleporting
+                    and (not state.manual or state.manual.waitingParty) then
+                    local ok, result = pcall(function() return remote:InvokeServer(target) end)
+                    if state.running then
+                        if ok then party.attempts=party.attempts+1 end
+                        partyReport((ok and "Invite sent @" or "Invite failed @") .. name .. " | " .. tostring(result))
+                    end
+                end
+                party.inFlight[name] = nil
+            end)
+        end
+    end
+end
+
+local function buttonNearLabel(label)
+    local current = label
+    for _=1,4 do
+        if not current or current==playerGui or current:IsA("ScreenGui") then return nil end
+        if current:IsA("GuiButton") then return current end
+        local found
+        if type(current.GetDescendants)=="function" then
+            for _, child in ipairs(current:GetDescendants()) do
+                if child:IsA("GuiButton") then
+                    if found then return nil end
+                    found=child
+                end
+            end
+        end
+        if found then return found end
+        current=current.Parent
+    end
+end
+local function manualButton(predicate, visibleOnly)
+    local found
+    for _, label in ipairs(playerGui:GetDescendants()) do
+        if (label:IsA("TextLabel") or label:IsA("TextButton")) and not label:IsDescendantOf(screen)
+            and predicate(normal(label.Text)) then
+            local button=buttonNearLabel(label)
+            if button and (not visibleOnly or (visible(label) and visible(button))) then
+                if found and found~=button then error("Multiple matching buttons; choose the menu manually") end
+                found=button
+            end
+        end
+    end
+    return found
+end
+local function manualClick(button)
+    if not button then error("Button unavailable") end
+    if type(getconnections)=="function" then
+        for _, signal in ipairs({button.Activated, button.MouseButton1Click}) do
+            local ok, connections=pcall(getconnections, signal)
+            if ok and type(connections)=="table" then
+                local fired=false
+                for _, connection in ipairs(connections) do
+                    if connection.Enabled~=false then
+                        if type(firesignal)=="function" then firesignal(signal) return true end
+                        local success=pcall(function() connection:Fire() end)
+                        if success then fired=true end
+                    end
+                end
+                if fired then return true end
+            end
+        end
+    end
+    if visible(button) and clickGui(button, true) then return true end
+    error("Cannot invoke button; getconnections/firesignal required for hidden buttons")
+end
+local function alive(action)
+    return state.running and state.manual==action and not state.teleporting
+end
+local function waitForParty(action)
+    action.waitingParty=true
+    while alive(action) do
+        if partyReady() then action.waitingParty=false return true end
+        task.wait(0.5)
+    end
+    action.waitingParty=false
+    return false
+end
+local function privateReturn(action)
+    if not waitForParty(action) then return end
+    local function targetButton()
+        return manualButton(function(text) return serverNameKey(text)==serverNameKey(LOBBY_SERVER_NAME) end, true)
+    end
+    local target=targetButton()
+    if not target then
+        local back=manualButton(function(text) return text=="return to lobby" end, false)
+        if not back then error("Return to Lobby not found; open the game's Settings once") end
+        manualClick(back)
+        local deadline=os.clock()+5
+        repeat
+            task.wait(0.15)
+            if not alive(action) then return end
+            target=targetButton()
+        until target or os.clock()>=deadline
+    end
+    if not target then error("Server button not found: " .. LOBBY_SERVER_NAME) end
+    if not waitForParty(action) then return end
+    manualClick(target)
+    report("Return request sent to " .. LOBBY_SERVER_NAME)
+end
+local function joinById(action)
+    local hub=path(playerGui,"HubGUI")
+    local servers=path(playerGui,"LeftUI_test","Buttons","Servers")
+    local join=path(hub,"Main","Main","Recent","Frame","Outer","List","JoinById")
+    local inputBox, button=path(join,"Input"), path(join,"Action")
+    if not hub or not servers or not inputBox or not button then error("Join Server ID GUI not found in lobby") end
+    if not hub.Enabled then manualClick(servers) end
+    local deadline=os.clock()+6
+    while alive(action) and not hub.Enabled and os.clock()<deadline do task.wait(0.1) end
+    if not alive(action) then return end
+    if not hub.Enabled then error("Server menu did not open") end
+    task.wait(1)
+    if not alive(action) then return end
+    local id=party.serverId
+    inputBox.Text=id
+    task.wait(0.5)
+    if not alive(action) then return end
+    -- Persist before teleport; resuming in the destination must not rejoin forever.
+    writefile(JOIN_FILE,id)
+    party.joinSent=true
+    manualClick(button)
+    partyReport("Join request sent: " .. id)
+    deadline=os.clock()+20
+    while alive(action) and os.clock()<deadline do task.wait(0.25) end
+    if alive(action) then error("Join Server ID did not teleport; retrying in 10s") end
+end
+function state.cancelManual()
+    state.manual=nil
+    party.nextJoinAt=os.clock()+RETRY_SECONDS
+    report("Manual action cancelled")
+end
+function state.teleportFailed()
+    if state.manual and state.manual.kind=="join" then
+        party.joinSent=false
+        pcall(writefile,JOIN_FILE,"")
+        state.manual=nil
+        party.nextJoinAt=os.clock()+RETRY_SECONDS
+    end
+end
+function state.startManual(kind)
+    if not state.running or state.teleporting or state.manual then return false end
+    if os.clock() < (state.manualCooldown or 0) then return false end
+    if kind~="return" and kind~="join" then return false end
+    if kind=="join" and game.PlaceId~=LOBBY_PLACE then report("Join Server ID is available in the lobby; use F5 to return") return false end
+    state.epoch=state.epoch+1
+    local action={kind=kind}
+    state.manual=action
+    task.spawn(function()
+        local ok, err=pcall(function()
+            if not ensureQueued() then error("Teleport resume could not be prepared") end
+            local deadline=os.clock()+20
+            while state.request and not state.request.done and alive(action) and os.clock()<deadline do task.wait(0.2) end
+            if not alive(action) then return end
+            if state.request and not state.request.done then error("Portal request is still pending; try again after its response") end
+            state.request=nil
+            if kind=="return" then privateReturn(action) else joinById(action) end
+        end)
+        if not ok and state.running then
+            if kind=="join" then party.joinSent=false pcall(writefile,JOIN_FILE,"") end
+            partyReport(tostring(err))
+            report(tostring(err))
+        end
+        party.nextJoinAt=os.clock()+RETRY_SECONDS
+        state.manualCooldown=os.clock()+5
+        if state.manual==action then state.manual=nil end
+    end)
+    return true
+end
+function state.partyTick()
+    if not state.running or not party.running or state.teleporting then return end
+    if party.auto and os.clock()>=(party.nextInviteAt or 0) then
+        party.nextInviteAt=os.clock()+1
+        state.inviteNow()
+    end
+    if not state.manual and party.autoJoin and not party.joinSent and game.PlaceId==LOBBY_PLACE and os.clock()>=party.nextJoinAt then
+        state.startManual("join")
+    end
+end
+
 local function buildFluentUI()
     local source = game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua")
     if not state.running then return end
@@ -697,7 +1007,7 @@ local function buildFluentUI()
         if type(Fluent.Destroy) == "function" then Fluent:Destroy() end
     end
     local Window = Fluent:CreateWindow({
-        Title = "Melosocute | Misty Auto",
+        Title = "Melosocute | AA Hub",
         SubTitle = "v" .. VERSION,
         TabWidth = 150,
         Size = UDim2.fromOffset(580, 460),
@@ -706,6 +1016,7 @@ local function buildFluentUI()
         MinimizeKey = Enum.KeyCode.LeftControl,
     })
     local main = Window:AddTab({ Title = "ฟาร์ม", Icon = "play" })
+    local partyTab = Window:AddTab({ Title = "ปาร์ตี้", Icon = "users" })
     local settings = Window:AddTab({ Title = "ตั้งค่า", Icon = "settings" })
     local current = main:AddParagraph({ Title = "สถานะปัจจุบัน", Content = state.lastMessage or "Starting" })
     main:AddParagraph({
@@ -768,12 +1079,64 @@ local function buildFluentUI()
         local ok, err = state.updateSettings(6, 60, "Melosocuteeee Server")
         if not ok then Fluent:Notify({ Title = "บันทึกไม่สำเร็จ", Content = tostring(err), Duration = 6 }) end
     end })
+    main:AddButton({ Title = "กลับเซิร์ฟเวอร์ส่วนตัว (F5)", Description = "รอคนครบตามที่ตั้ง แล้วกลับชื่อเซิร์ฟเวอร์ในแท็บตั้งค่า", Callback = function()
+        state.startManual("return")
+    end })
+    main:AddButton({ Title = "ยกเลิกคำสั่งกลับ / เข้าเซิร์ฟ", Callback = state.cancelManual })
+    local partyStatus = partyTab:AddParagraph({ Title = "สถานะปาร์ตี้", Content = party.status })
+    local namesInput = partyTab:AddInput("PartyNames", {
+        Title = "รายชื่อที่ต้องการเชิญ", Description = "Username จริง คั่นด้วย comma แก้รายชื่อแล้วกด Enter",
+        Default = table.concat(party.names, ", "), Placeholder = "name1, name2, name3", Finished = true,
+    })
+    local inviteToggle = partyTab:AddToggle("PartyAutoInvite", { Title = "Auto Invite ทุก 1 วินาที", Default = party.auto })
+    local idInput = partyTab:AddInput("PartyServerId", {
+        Title = "Server ID", Default = party.serverId, Placeholder = "CFFW-F2AF", Finished = true,
+    })
+    local joinToggle = partyTab:AddToggle("PartyAutoJoin", { Title = "Auto Join Server ID ก่อนลงด่าน", Default = party.autoJoin })
+    partyTab:AddParagraph({ Title = "การเข้าเซิร์ฟเวอร์", Content = "Server ID ใช้เมนู Servers ในล็อบบี้\nF5 ใช้ชื่อเซิร์ฟเวอร์จากแท็บตั้งค่า\nF8 หยุดเฉพาะ Misty Auto; ปิด Auto Invite / Auto Join ได้ในแท็บนี้" })
+    local partySyncing = false
+    state.refreshPartyUI = function(syncControls)
+        if partySyncing or Fluent.Unloaded then return end
+        partySyncing = true
+        local ok, err = pcall(function()
+            if syncControls then
+                namesInput:SetValue(table.concat(party.names, ", "))
+                inviteToggle:SetValue(party.auto)
+                joinToggle:SetValue(party.autoJoin)
+                idInput:SetValue(party.serverId)
+            end
+            if type(partyStatus.SetDesc)=="function" then
+                partyStatus:SetDesc(party.status .. "\nNames " .. #party.names .. " | Invites " .. party.attempts)
+            end
+        end)
+        partySyncing = false
+        if not ok then warn("[AA Hub] Party UI: " .. tostring(err)) end
+    end
+    local function changeParty(field,value)
+        if partySyncing or not state.running then return end
+        local config={names=table.concat(party.names,","), auto=party.auto, autoJoin=party.autoJoin, serverId=party.serverId}
+        config[field]=value
+        local ok, err=state.updateParty(config.names,config.auto,config.autoJoin,config.serverId)
+        state.refreshPartyUI(true)
+        if not ok then
+            Fluent:Notify({Title="บันทึกไม่สำเร็จ",Content=tostring(err),Duration=6})
+        end
+    end
+    partySyncing=true
+    namesInput:OnChanged(function() changeParty("names",namesInput.Value) end)
+    inviteToggle:OnChanged(function() changeParty("auto",inviteToggle.Value) end)
+    joinToggle:OnChanged(function() changeParty("autoJoin",joinToggle.Value) end)
+    idInput:OnChanged(function() changeParty("serverId",idInput.Value) end)
+    partySyncing=false
+    partyTab:AddButton({Title="เชิญรายชื่อที่บันทึกตอนนี้",Callback=state.inviteNow})
+    partyTab:AddButton({Title="เข้า Server ID ตอนนี้",Callback=function() state.startManual("join") end})
+    state.refreshPartyUI(true)
     state.syncUI()
     Window:SelectTab(1)
     -- The compact controls remain available if Fluent fails or is unloaded.
     status.Visible = type(current.SetDesc) ~= "function"
     toggle.Visible = false
-    Fluent:Notify({ Title = "Misty Auto", Content = "โหลด UI แล้ว • F8 เปิด/หยุด • Left Ctrl ย่อหน้าต่าง", Duration = 6 })
+    Fluent:Notify({ Title = "AA Hub", Content = "F5 กลับเซิร์ฟ • F8 เปิด/หยุด Misty • Left Ctrl ย่อหน้าต่าง", Duration = 6 })
 end
 
 report("Running v" .. VERSION .. " | F8 pauses/resumes")
@@ -792,7 +1155,10 @@ task.spawn(function()
             state.fluent, state.syncUI, state.uiStatus = nil, nil, nil
             status.Visible, toggle.Visible = true, true
         end
-        if state.enabled and not state.teleporting then
+        local partyOK, partyError = pcall(state.partyTick)
+        if not partyOK then partyReport(tostring(partyError)) end
+        local joiningHub = party.autoJoin and not party.joinSent and game.PlaceId == LOBBY_PLACE
+        if state.enabled and not state.teleporting and not state.manual and not joiningHub then
             if state.retryReason and os.clock() < state.retryAfter then
                 local remaining = math.ceil(state.retryAfter - os.clock())
                 report(state.retryReason .. " | Retrying in " .. remaining .. "s")
@@ -819,7 +1185,8 @@ end
 local saved, saveError = pcall(function()
     writefile("MistyAuto_worker_v1.lua", source)
     assert(readfile("MistyAuto_worker_v1.lua") == source, "Worker readback failed")
-    writefile("MistyAuto_enabled_v2.txt", "1")
+    local userId = game:GetService("Players").LocalPlayer.UserId
+    writefile("MistyAuto_enabled_v3_" .. tostring(userId) .. ".txt", "1")
 end)
 if not saved then
     warn("[MistyAuto] Cannot save resume files: " .. tostring(saveError))
