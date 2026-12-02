@@ -1,0 +1,828 @@
+-- Misty Auto Day/Night v1.11
+-- Paste this entire file into Potassium and execute once.
+-- Runs automatically. F8 or the on-screen button pauses/resumes.
+-- Fluent UI: Left Ctrl minimizes. Settings auto-save per account.
+-- Party size (1-6), lobby wait (0-180s), and target server are editable in Settings.
+-- Chooses Melosocuteeee Server in the lobby chooser. Missing target retries every 10s.
+-- Disable Auto Replay / Auto Next in other macros so this worker owns result actions.
+-- Waits 60 seconds after worker initialization in each lobby before portal actions.
+-- Clicks visible reward prompts (Click/Tap anywhere to continue), then handles results.
+-- Recoverable failures wait 10 seconds before retrying. Manual Pause stays paused.
+-- Defaults to exactly 6 distinct PartyUI roster members including yourself before
+-- opening/starting a portal, Replay, and Return to lobby. Ignores AddSlot/templates.
+-- This gate reads party membership; it does not read other clients' ready votes.
+-- Day finishes -> Replay until the saved Night countdown expires.
+-- Then finish the current round -> lobby -> try Night first.
+-- Start in the lobby once to initialize the countdown. An uninitialized Day run
+-- returns once at the end of the round to initialize it.
+-- Night must be explicitly rejected before Day is selected.
+-- Night finishes -> lobby -> request Night again; confirmed rejection -> Day.
+-- Uses Hard for both routes. Legacy forced-Day flags are ignored.
+-- Recognizes the observed Thai Return/Replay button labels.
+-- Writes task-owned worker, enabled-state and countdown files for teleport resume.
+-- Requires queue_on_teleport (or a supported alias), readfile and writefile.
+-- Unit placement/combat can be supplied by your existing gameplay macro.
+
+if type(getgenv) ~= "function" or type(loadstring) ~= "function" then
+    warn("[MistyAuto] This runtime needs getgenv and loadstring")
+    return
+end
+local queue = queue_on_teleport or queueonteleport
+if type(queue) ~= "function" and type(syn) == "table" then
+    queue = syn.queue_on_teleport
+end
+if type(queue) ~= "function" or type(writefile) ~= "function"
+    or type(readfile) ~= "function" then
+    warn("[MistyAuto] Teleport resume and file functions are required")
+    return
+end
+
+local source = [====[
+-- Misty Village automation. Uses the two routes recorded by the user.
+local VERSION = "1.11"
+local RETRY_SECONDS = 10
+local REQUIRED_PARTY_SIZE = 6
+local LOBBY_WAIT_SECONDS = 60
+local LOBBY_SERVER_NAME = "Melosocuteeee Server"
+local WORKER_FILE = "MistyAuto_worker_v1.lua"
+local ENABLED_FILE = "MistyAuto_enabled_v2.txt"
+local NIGHT_FILE = "MistyAuto_night_at_v2.txt"
+local LOBBY_PLACE = 8304191830
+local MATCH_PLACE = 8349889591
+local env = getgenv()
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+if game.PlaceId ~= LOBBY_PLACE and game.PlaceId ~= MATCH_PLACE then
+    warn("[MistyAuto] Unsupported place: " .. tostring(game.PlaceId))
+    return
+end
+if env.MistyAuto and env.MistyAuto.running and env.MistyAuto.version == VERSION then
+    env.MistyAuto.setEnabled(true)
+    return
+end
+if env.MistyAuto then
+    local previous = env.MistyAuto
+    previous.enabled = false
+    previous.running = false
+    previous.epoch = (previous.epoch or 0) + 1
+    previous.setEnabled = function() return false end
+    for _, connection in ipairs(previous.connections or {}) do connection:Disconnect() end
+    if previous.closeUI then pcall(previous.closeUI) end
+end
+pcall(writefile, "MistyAuto_enabled_v1.txt", "0")
+
+local Players = game:GetService("Players")
+local Input = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local player = Players.LocalPlayer
+while not player do
+    task.wait(0.2)
+    player = Players.LocalPlayer
+end
+local playerGui = player:WaitForChild("PlayerGui")
+local SETTINGS_FILE = "MistyAuto_settings_" .. tostring(player.UserId) .. ".txt"
+local function validateSettings(count, seconds, server)
+    count, seconds = tonumber(count), tonumber(seconds)
+    if not count or count ~= math.floor(count) or count < 1 or count > 6 then
+        return nil, "Party size must be an integer from 1 to 6"
+    end
+    if not seconds or seconds ~= math.floor(seconds) or seconds < 0 or seconds > 180 then
+        return nil, "Lobby wait must be an integer from 0 to 180"
+    end
+    if type(server) ~= "string" or server:find("[\r\n]") then
+        return nil, "Enter a server name on one line"
+    end
+    server = server:match("^%s*(.-)%s*$")
+    if #server < 1 or #server > 100 then return nil, "Enter a server name (1-100 bytes)" end
+    return { PartySize = count, LobbyWait = seconds, ServerName = server }
+end
+local configRead, configText = pcall(readfile, SETTINGS_FILE)
+if configRead and type(configText) == "string" then
+    local count, seconds, server = configText:match("^(%d+)\n(%d+)\n([^\r\n]+)$")
+    local config = validateSettings(count, seconds, server)
+    if config then
+        REQUIRED_PARTY_SIZE, LOBBY_WAIT_SECONDS, LOBBY_SERVER_NAME = config.PartySize, config.LobbyWait, config.ServerName
+    end
+end
+local lobbyStartedAt = os.clock()
+local lobbyReadyAt = lobbyStartedAt + LOBBY_WAIT_SECONDS
+local queue = queue_on_teleport or queueonteleport
+if type(queue) ~= "function" and type(syn) == "table" then
+    queue = syn.queue_on_teleport
+end
+if type(queue) ~= "function" or type(readfile) ~= "function"
+    or type(writefile) ~= "function" then
+    warn("[MistyAuto] queue_on_teleport, readfile and writefile are required")
+    return
+end
+
+local state = {
+    version = VERSION,
+    connections = {},
+    running = true,
+    enabled = true,
+    teleporting = false,
+    resultAction = nil,
+    request = nil,
+    epoch = 0,
+    retryAfter = 0,
+}
+env.MistyAuto = state
+local loadedDeadline, savedDeadline = pcall(readfile, NIGHT_FILE)
+if loadedDeadline then state.nightAt = tonumber(savedDeadline) end
+local oldControls = playerGui:FindFirstChild("MistyAutoControls")
+if oldControls then oldControls:Destroy() end
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "MistyAutoControls"
+screen.ResetOnSpawn = false
+screen.DisplayOrder = 90
+screen.Parent = playerGui
+local status = Instance.new("TextLabel")
+status.Size = UDim2.fromOffset(390, 42)
+status.Position = UDim2.new(0.5, -195, 0, 75)
+status.BackgroundColor3 = Color3.fromRGB(27, 31, 41)
+status.TextColor3 = Color3.fromRGB(235, 240, 250)
+status.Font = Enum.Font.Gotham
+status.TextSize = 14
+status.TextWrapped = true
+status.Parent = screen
+local toggle = Instance.new("TextButton")
+toggle.Size = UDim2.fromOffset(140, 30)
+toggle.Position = UDim2.new(0.5, -70, 0, 119)
+toggle.BackgroundColor3 = Color3.fromRGB(58, 64, 83)
+toggle.TextColor3 = Color3.new(1, 1, 1)
+toggle.Font = Enum.Font.Gotham
+toggle.TextSize = 14
+toggle.Text = "Pause (F8)"
+toggle.Parent = screen
+
+local function report(message)
+    if state.lastMessage == message then return end
+    state.lastMessage = message
+    status.Text = "Misty Auto | " .. message
+    if state.uiStatus then pcall(state.uiStatus, message) end
+    print("[MistyAuto] " .. message)
+end
+
+function state.setEnabled(enabled)
+    if not state.running then return end
+    local ok, reason = pcall(writefile, ENABLED_FILE, enabled and "1" or "0")
+    if not ok then
+        state.enabled = false
+        state.epoch = state.epoch + 1
+        toggle.Text = "Resume (F8)"
+        report("State save failed: " .. tostring(reason))
+        if state.syncUI then state.syncUI() end
+        return
+    end
+    state.enabled = enabled
+    state.epoch = state.epoch + 1
+    state.retryReason = nil
+    state.retryAfter = 0
+    if enabled and state.resultAction == "lobby" then
+        state.resultAction = nil
+    end
+    toggle.Text = enabled and "Pause (F8)" or "Resume (F8)"
+    report(enabled and "Running" or "Paused")
+    if state.syncUI then state.syncUI() end
+end
+
+function state.getSettings()
+    return { PartySize = REQUIRED_PARTY_SIZE, LobbyWait = LOBBY_WAIT_SECONDS, ServerName = LOBBY_SERVER_NAME }
+end
+
+function state.updateSettings(count, seconds, server)
+    if not state.running then return false, "This script instance has stopped" end
+    local config, reason = validateSettings(count, seconds, server)
+    if not config then return false, reason end
+    local text = config.PartySize .. "\n" .. config.LobbyWait .. "\n" .. config.ServerName
+    local ok, err = pcall(writefile, SETTINGS_FILE, text)
+    if not ok then return false, "Settings save failed: " .. tostring(err) end
+    REQUIRED_PARTY_SIZE, LOBBY_WAIT_SECONDS, LOBBY_SERVER_NAME = config.PartySize, config.LobbyWait, config.ServerName
+    lobbyReadyAt = lobbyStartedAt + LOBBY_WAIT_SECONDS
+    state.serverRetryAt = nil
+    state.epoch = state.epoch + 1
+    if state.syncUI then state.syncUI() end
+    return true
+end
+
+local function retry(reason)
+    if not state.enabled or not state.running then return end
+    state.epoch = state.epoch + 1
+    state.retryReason = reason
+    state.retryAfter = os.clock() + RETRY_SECONDS
+    if state.resultAction == "lobby" then
+        state.resultAction = nil
+        state.serverRetryAt = nil
+    end
+    report(reason .. " | Retrying in " .. RETRY_SECONDS .. "s")
+end
+
+local queuedCode = string.format([[
+local ok, enabled = pcall(readfile, %q)
+if ok and enabled == "1" then
+    local loaded, source = pcall(readfile, %q)
+    if loaded then
+        local run, reason = loadstring(source)
+        if run then run() else warn("[MistyAuto] " .. tostring(reason)) end
+    else
+        warn("[MistyAuto] Cannot read worker: " .. tostring(source))
+    end
+end
+]], ENABLED_FILE, WORKER_FILE)
+local queueRegistered = false
+local function ensureQueued()
+    if queueRegistered then return true end
+    local queued, queueError = pcall(queue, queuedCode)
+    if not queued then
+        retry("Teleport queue failed: " .. tostring(queueError))
+        return false
+    end
+    queueRegistered = true
+    return true
+end
+
+table.insert(state.connections, toggle.Activated:Connect(function()
+    state.setEnabled(not state.enabled)
+end))
+table.insert(state.connections, Input.InputBegan:Connect(function(key, processed)
+    if not processed and not Input:GetFocusedTextBox()
+        and key.KeyCode == Enum.KeyCode.F8 then
+        state.setEnabled(not state.enabled)
+    end
+end))
+table.insert(state.connections, player.OnTeleport:Connect(function(teleportState)
+    if teleportState == Enum.TeleportState.Failed then
+        state.teleporting = false
+        state.resultAction = nil
+        retry("Teleport failed")
+    else
+        state.teleporting = true
+        report("Teleport: " .. teleportState.Name)
+    end
+end))
+
+local buttonAliases = {
+    ["กลับไปที่ล็อบบี้"] = "return to lobby",
+    ["เล่นซ้ำ"] = "replay",
+}
+
+local function normal(text)
+    text = text:gsub("<[^>]+>", ""):gsub("%s+", " ")
+    text = text:match("^%s*(.-)%s*$"):lower()
+    return buttonAliases[text] or text
+end
+
+local function visible(object)
+    local current = object
+    while current and current ~= playerGui do
+        if current:IsA("GuiObject") and not current.Visible then return false end
+        if current:IsA("ScreenGui") and not current.Enabled then return false end
+        current = current.Parent
+    end
+    return current == playerGui and not object:IsDescendantOf(screen)
+end
+
+local function inspectUI()
+    local view = { texts = {}, buttons = {} }
+    for _, object in ipairs(playerGui:GetDescendants()) do
+        if (object:IsA("TextLabel") or object:IsA("TextButton")) and visible(object) then
+            local text = normal(object.Text)
+            table.insert(view.texts, { text = text, object = object })
+            local button = object
+            while button and button ~= playerGui and not button:IsA("GuiButton") do
+                button = button.Parent
+            end
+            if button and button:IsA("GuiButton") and button.Active
+                and button.AbsoluteSize.X > 0 and button.AbsoluteSize.Y > 0 then
+                view.buttons[text] = view.buttons[text] or {}
+                view.buttons[text][button] = true
+            end
+        end
+    end
+    return view
+end
+
+local function findButton(view, label)
+    local found
+    for button in pairs(view.buttons[label] or {}) do
+        if found then error("Multiple visible buttons: " .. label) end
+        found = button
+    end
+    return found
+end
+
+local function hasText(view, text)
+    for _, item in ipairs(view.texts) do
+        if item.text:find(text, 1, true) then return true end
+    end
+    return false
+end
+
+local function stageMode(view, root)
+    local day, night = false, false
+    for _, item in ipairs(view.texts) do
+        if not root or item.object:IsDescendantOf(root) then
+            local text = item.text
+            if text == "day stage" or text == "misty village day stage" then day = true end
+            if text == "night stage" or text == "misty village night stage" then night = true end
+        end
+    end
+    if day and not night then return "day" end
+    if night and not day then return "night" end
+end
+
+local function portalMode(view, button)
+    local root = button:FindFirstAncestorOfClass("ScreenGui")
+    return stageMode(view, root) or stageMode(view)
+end
+
+local function clickGui(object)
+    if not state.enabled or state.teleporting or not visible(object) then return false end
+    if object.AbsoluteSize.X <= 0 or object.AbsoluteSize.Y <= 0 then return false end
+    local center = object.AbsolutePosition + object.AbsoluteSize / 2 + GuiService:GetGuiInset()
+    local x, y = math.round(center.X), math.round(center.Y)
+    local virtualInput = game:GetService("VirtualInputManager")
+    virtualInput:SendMouseButtonEvent(x, y, 0, true, game, 0)
+    task.wait(0.05)
+    virtualInput:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    return true
+end
+
+local function press(button)
+    if not state.enabled or state.teleporting or not visible(button) then return false end
+    if type(firesignal) == "function" and type(getconnections) == "function" then
+        local ok, connections = pcall(getconnections, button.MouseButton1Click)
+        if ok and type(connections) == "table" then
+            for _, connection in pairs(connections) do
+                if connection.Enabled ~= false then
+                    firesignal(button.MouseButton1Click)
+                    return true
+                end
+            end
+        end
+    end
+    return clickGui(button)
+end
+
+local function dismissReward(view)
+    for _, item in ipairs(view.texts) do
+        local text = item.text:gsub("^%(", ""):gsub("%)$", "")
+        if text == "click anywhere to continue" or text == "tap anywhere to continue" then
+            -- Reward overlays can use a global input listener rather than a GuiButton.
+            -- Click the visible prompt using its current GUI position, then rescan.
+            if os.clock() >= (state.rewardClickAfter or 0) then
+                state.rewardClickAfter = os.clock() + 1.5
+                report("Reward received: clicking to continue")
+                clickGui(item.object)
+            end
+            return true
+        end
+    end
+    state.rewardClickAfter = nil
+    return false
+end
+
+local function continueRun(epoch)
+    return state.enabled and state.epoch == epoch and not state.teleporting
+end
+
+local function partyReady()
+    local party = playerGui:FindFirstChild("PartyUI")
+    local main = party and party:FindFirstChild("Main")
+    local members = main and main:FindFirstChild("Members")
+    if not members then
+        report("Waiting for PartyUI member data (need " .. REQUIRED_PARTY_SIZE .. ")")
+        return false
+    end
+
+    local seen, count = {}, 0
+    for _, frame in ipairs(members:GetChildren()) do
+        if frame.Name == "PlayerFrame" and frame:IsA("GuiObject") and frame.Visible then
+            local memberMain = frame:FindFirstChild("Main")
+            local icon = memberMain and memberMain:FindFirstChild("PlayerIcon")
+            local id
+            if icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) then
+                id = tonumber(icon.Image:match("[?&]id=(%d+)"))
+            end
+            if not id then
+                local label = frame:FindFirstChild("name")
+                if label and label:IsA("TextLabel") then
+                    local member = Players:FindFirstChild(label.Text)
+                    if member and member:IsA("Player") then id = member.UserId end
+                end
+            end
+            if id and id > 0 and not seen[id] then
+                seen[id] = true
+                count = count + 1
+            end
+        end
+    end
+
+    if not seen[player.UserId] then
+        report("Waiting for your own entry in PartyUI")
+        return false
+    end
+    if count ~= REQUIRED_PARTY_SIZE then
+        report("Waiting for party members: " .. count .. "/" .. REQUIRED_PARTY_SIZE)
+        return false
+    end
+    return true
+end
+
+local function serverNameKey(text)
+    return normal(text):gsub("'s%s+server$", " server"):gsub("^@", "")
+end
+
+local function selectLobbyServer(view)
+    local wanted, target = serverNameKey(LOBBY_SERVER_NAME), nil
+    for label, buttons in pairs(view.buttons) do
+        if serverNameKey(label) == wanted then
+            for button in pairs(buttons) do
+                if target and target ~= button then
+                    report("Multiple entries for " .. LOBBY_SERVER_NAME .. "; waiting")
+                    return true
+                end
+                target = button
+            end
+        end
+    end
+    local menuVisible = target or findButton(view, "public")
+        or findButton(view, "public server") or hasText(view, "select server")
+    if not menuVisible then return false end
+    if os.clock() < (state.serverRetryAt or 0) then return true end
+    if not target then
+        state.serverRetryAt = os.clock() + RETRY_SECONDS
+        report("Waiting for " .. LOBBY_SERVER_NAME .. " | Checking again in 10s")
+        return true
+    end
+    if not partyReady() then return true end
+    state.resultAction = "lobby"
+    state.resultActionAt = os.clock()
+    state.serverRetryAt = os.clock() + RETRY_SECONDS
+    report("Selecting " .. LOBBY_SERVER_NAME)
+    press(target)
+    return true
+end
+
+local function clockDeadline()
+    local clock = playerGui:FindFirstChild("SwordsmithClock")
+    local main = clock and clock:FindFirstChild("Main")
+    local timer = main and main:FindFirstChild("Time")
+    if not timer or not timer:IsA("TextLabel") then return end
+    local minutes, seconds = normal(timer.Text):match("^(%d+):(%d%d)$")
+    if not minutes or tonumber(seconds) >= 60 then return end
+    return os.time() + tonumber(minutes) * 60 + tonumber(seconds) + 2
+end
+
+local function saveDeadline(deadline)
+    if not deadline then
+        retry("Waiting for SwordsmithClock")
+        return false
+    end
+    writefile(NIGHT_FILE, tostring(deadline))
+    state.nightAt = deadline
+    return true
+end
+
+local function startPortal(view, button, epoch)
+    local mode = portalMode(view, button)
+    if not mode or not hasText(view, "misty village") then
+        retry("Cannot confirm that this portal is Misty Village")
+        return
+    end
+    if not partyReady() then return end
+    report("Starting Misty " .. mode .. " / Hard")
+    if not press(button) then return end
+    local deadline = os.clock() + 25
+    while continueRun(epoch) and os.clock() < deadline do task.wait(0.25) end
+    if continueRun(epoch) then retry("Start sent, but teleport has not begun") end
+end
+
+local function requestPortal(mode, epoch)
+    local endpoints = game:GetService("ReplicatedStorage"):FindFirstChild("endpoints")
+    local remotes = endpoints and endpoints:FindFirstChild("client_to_server")
+    local remote = remotes and remotes:FindFirstChild("open_portal_level_new")
+    if not remote or not remote:IsA("RemoteFunction") then
+        retry("open_portal_level_new is unavailable")
+        return
+    end
+    local request = { done = false }
+    state.request = request
+    report("Requesting Misty " .. mode .. " / Hard")
+    task.spawn(function()
+        request.ok, request.result = pcall(function()
+            return remote:InvokeServer("swordsmith_" .. mode, { difficulty = "Hard" })
+        end)
+        request.done = true
+    end)
+    local deadline = os.clock() + 20
+    while not request.done and continueRun(epoch) and os.clock() < deadline do task.wait(0.2) end
+    if not continueRun(epoch) then return end
+    if not request.done then
+        retry("Portal request timed out; waiting for its response")
+        return
+    end
+    state.request = nil
+    print("[MistyAuto] Portal response:", mode, request.ok, request.result)
+    if not request.ok then
+        retry("Portal request failed: " .. tostring(request.result))
+        return
+    end
+
+    -- Even a returned false/nil is checked against the actual portal UI.
+    deadline = os.clock() + 15
+    local otherMode
+    repeat
+        if not continueRun(epoch) then return end
+        local view = inspectUI()
+        local button = findButton(view, "start")
+        if button then
+            otherMode = portalMode(view, button)
+            if otherMode == mode and hasText(view, "misty village") then
+                return view, button, "opened"
+            end
+        end
+        if mode == "night" and hasText(view, "night is over in misty village") then
+            return nil, nil, "rejected"
+        end
+        task.wait(0.25)
+    until os.clock() >= deadline
+    if otherMode then
+        retry("Requested " .. mode .. ", but portal shows " .. otherMode)
+    elseif request.result == false then
+        return nil, nil, "rejected"
+    else
+        retry("No confirmed " .. mode .. " portal")
+    end
+end
+
+local function lobbyStep(view)
+    local remaining = math.ceil(lobbyReadyAt - os.clock())
+    if remaining > 0 then
+        report("Waiting in lobby: " .. remaining .. "s")
+        return
+    end
+    local epoch = state.epoch
+    if not partyReady() then return end
+    if state.request then
+        if not state.request.done then
+            retry("Waiting for the existing portal request")
+            return
+        end
+        state.request = nil
+    end
+    local button = findButton(view, "start")
+    local wantedMode = "night"
+    if button then
+        local existingMode = portalMode(view, button)
+        if existingMode == wantedMode and hasText(view, "misty village") then
+            startPortal(view, button, epoch)
+            return
+        end
+        if not existingMode or not hasText(view, "misty village") then
+            retry("Existing portal could not be identified")
+            return
+        end
+        local cancel = findButton(view, "cancel")
+        if not cancel then
+            retry("Waiting for the portal Cancel button")
+            return
+        end
+        report("Closing the existing portal to enter " .. wantedMode)
+        press(cancel)
+        local deadline = os.clock() + 10
+        repeat
+            task.wait(0.25)
+            if not continueRun(epoch) then return end
+            view = inspectUI()
+        until not findButton(view, "start") or os.clock() >= deadline
+        if findButton(view, "start") then
+            retry("Existing portal did not close")
+            return
+        end
+    end
+    local nextNight = clockDeadline()
+    local opened, start, outcome = requestPortal("night", epoch)
+    if not continueRun(epoch) then return end
+    if start then
+        startPortal(opened, start, epoch)
+        return
+    end
+    if outcome ~= "rejected" then return end
+    if not saveDeadline(nextNight or clockDeadline()) then return end
+    report("Night request rejected; opening Day until the clock reaches Night")
+    opened, start = requestPortal("day", epoch)
+    if not continueRun(epoch) then return end
+    if start then
+        startPortal(opened, start, epoch)
+    else
+        retry("Neither portal was confirmed")
+    end
+end
+
+local function matchStep(view)
+    if dismissReward(view) then return end
+    if selectLobbyServer(view) then return end
+    local mode = stageMode(view)
+    if state.resultAction then
+        local back = findButton(view, "return to lobby")
+        local replay = findButton(view, "replay")
+        if state.resultAction == "lobby" then
+            if not state.teleporting and os.clock() - state.resultActionAt > 45 then
+                retry("Lobby return did not teleport")
+            end
+        end
+        if not back and not replay and state.resultAction == "replay" then
+            state.resultAction = nil
+            report("Replay accepted; waiting for the next result")
+        end
+        return
+    end
+
+    if not hasText(view, "misty village") or not mode then
+        report("Waiting for the Misty Village stage UI")
+        return
+    end
+    local back = findButton(view, "return to lobby")
+    local replay = findButton(view, "replay")
+    if back and (replay or mode == "night") then
+        if not partyReady() then return end
+        state.serverRetryAt = nil
+        local nightDue = state.nightAt and os.time() >= state.nightAt
+        local needsCalibration = not state.nightAt
+        local returnForNight = mode == "day" and (nightDue or needsCalibration)
+        local finishedNight = mode == "night"
+        local returnToLobby = returnForNight or finishedNight
+        local action = returnToLobby and "lobby" or "replay"
+        local button = returnToLobby and back or replay
+        -- Mark before pressing because a callback can trigger teleport immediately.
+        state.resultAction = action
+        state.resultActionAt = os.clock()
+        if press(button) then
+            if finishedNight then
+                report("Night finished: returning to lobby to request Night again")
+            elseif returnForNight then
+                report(needsCalibration and "First run: returning once to initialize the Night clock"
+                    or "Night time reached: round finished, returning to lobby")
+            else
+                report(mode .. ": Replay sent")
+            end
+        else
+            state.resultAction = nil
+        end
+        return
+    end
+    local finished = hasText(view, "defeat") or hasText(view, "victory")
+    local nextButton = findButton(view, "next")
+    if finished and nextButton then
+        report("Round finished; pressing Next")
+        press(nextButton)
+        state.retryAfter = os.clock() + 3
+    else
+        report("Playing " .. mode .. "; waiting for the round to finish")
+    end
+end
+
+local function buildFluentUI()
+    local source = game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua")
+    if not state.running then return end
+    local run, reason = loadstring(source)
+    if not run then error(reason) end
+    local Fluent = run()
+    if type(Fluent) ~= "table" then error("Fluent did not return a library") end
+    state.fluent = Fluent
+    state.closeUI = function()
+        if type(Fluent.Destroy) == "function" then Fluent:Destroy() end
+    end
+    local Window = Fluent:CreateWindow({
+        Title = "Melosocute | Misty Auto",
+        SubTitle = "v" .. VERSION,
+        TabWidth = 150,
+        Size = UDim2.fromOffset(580, 460),
+        Acrylic = false,
+        Theme = "Dark",
+        MinimizeKey = Enum.KeyCode.LeftControl,
+    })
+    local main = Window:AddTab({ Title = "ฟาร์ม", Icon = "play" })
+    local settings = Window:AddTab({ Title = "ตั้งค่า", Icon = "settings" })
+    local current = main:AddParagraph({ Title = "สถานะปัจจุบัน", Content = state.lastMessage or "Starting" })
+    main:AddParagraph({
+        Title = "Misty Village • Hard",
+        Content = "จบ Night → กลับล็อบบี้ → ลอง Night ก่อน → ถ้าเกมปฏิเสธจึงลง Day\nปิด Auto Replay / Auto Next ของมาโครอื่นก่อนใช้งาน",
+    })
+    local enabled = main:AddToggle("MistyEnabled", { Title = "เปิด Auto Join", Default = state.enabled })
+    main:AddParagraph({ Title = "ปุ่มลัด", Content = "F8 เปิด / หยุดการทำงาน\nLeft Ctrl ย่อ / แสดงหน้าต่าง" })
+    local count = settings:AddSlider("MistyPartySize", {
+        Title = "จำนวนคนในปาร์ตี้", Description = "รวมตัวคุณ ต้องครบจำนวนที่ตั้งก่อนเริ่มและกลับ",
+        Default = REQUIRED_PARTY_SIZE, Min = 1, Max = 6, Rounding = 0,
+    })
+    local waitTime = settings:AddSlider("MistyLobbyWait", {
+        Title = "รอในล็อบบี้ (วินาที)", Description = "นับจากสคริปต์เริ่มทำงานในล็อบบี้",
+        Default = LOBBY_WAIT_SECONDS, Min = 0, Max = 180, Rounding = 0,
+    })
+    local server = settings:AddInput("MistyServerName", {
+        Title = "เซิร์ฟเวอร์ที่จะกลับ", Default = LOBBY_SERVER_NAME,
+        Placeholder = "Melosocuteeee Server", Numeric = false, Finished = true,
+    })
+    settings:AddParagraph({ Title = "บันทึกอัตโนมัติ", Content = "จำนวนคน เวลารอ และชื่อเซิร์ฟเวอร์บันทึกแยกตามบัญชี\nแก้ชื่อเซิร์ฟเวอร์แล้วกด Enter เพื่อบันทึก" })
+    local syncing = false
+    state.uiStatus = function(message)
+        if type(current.SetDesc) == "function" then
+            current:SetDesc(message .. "\nParty " .. REQUIRED_PARTY_SIZE .. " | Lobby " .. LOBBY_WAIT_SECONDS .. "s\n" .. LOBBY_SERVER_NAME)
+        end
+    end
+    state.syncUI = function()
+        if syncing or Fluent.Unloaded then return end
+        syncing = true
+        local ok, err = pcall(function()
+            enabled:SetValue(state.enabled)
+            count:SetValue(REQUIRED_PARTY_SIZE)
+            waitTime:SetValue(LOBBY_WAIT_SECONDS)
+            server:SetValue(LOBBY_SERVER_NAME)
+            state.uiStatus(state.lastMessage or "Running")
+        end)
+        syncing = false
+        if not ok then warn("[MistyAuto] UI sync: " .. tostring(err)) end
+    end
+    local function update(field, value)
+        if syncing or not state.running then return end
+        local config = state.getSettings()
+        config[field] = value
+        local ok, err = state.updateSettings(config.PartySize, config.LobbyWait, config.ServerName)
+        if not ok then
+            state.syncUI()
+            Fluent:Notify({ Title = "บันทึกไม่สำเร็จ", Content = tostring(err), Duration = 6 })
+        end
+    end
+    syncing = true
+    enabled:OnChanged(function()
+        if not syncing and enabled.Value ~= state.enabled then state.setEnabled(enabled.Value) end
+    end)
+    count:OnChanged(function(value) update("PartySize", value) end)
+    waitTime:OnChanged(function(value) update("LobbyWait", value) end)
+    server:OnChanged(function() update("ServerName", server.Value) end)
+    syncing = false
+    settings:AddButton({ Title = "คืนค่าเริ่มต้น", Description = "6 คน / 60 วินาที / Melosocuteeee Server", Callback = function()
+        local ok, err = state.updateSettings(6, 60, "Melosocuteeee Server")
+        if not ok then Fluent:Notify({ Title = "บันทึกไม่สำเร็จ", Content = tostring(err), Duration = 6 }) end
+    end })
+    state.syncUI()
+    Window:SelectTab(1)
+    -- The compact controls remain available if Fluent fails or is unloaded.
+    status.Visible = type(current.SetDesc) ~= "function"
+    toggle.Visible = false
+    Fluent:Notify({ Title = "Misty Auto", Content = "โหลด UI แล้ว • F8 เปิด/หยุด • Left Ctrl ย่อหน้าต่าง", Duration = 6 })
+end
+
+report("Running v" .. VERSION .. " | F8 pauses/resumes")
+task.spawn(function()
+    local ok, reason = pcall(buildFluentUI)
+    if not ok and state.running then
+        if state.closeUI then pcall(state.closeUI) end
+        state.fluent, state.syncUI, state.uiStatus = nil, nil, nil
+        status.Visible, toggle.Visible = true, true
+        warn("[MistyAuto] Fluent unavailable; compact controls remain active: " .. tostring(reason))
+    end
+end)
+task.spawn(function()
+    while state.running do
+        if state.fluent and state.fluent.Unloaded then
+            state.fluent, state.syncUI, state.uiStatus = nil, nil, nil
+            status.Visible, toggle.Visible = true, true
+        end
+        if state.enabled and not state.teleporting then
+            if state.retryReason and os.clock() < state.retryAfter then
+                local remaining = math.ceil(state.retryAfter - os.clock())
+                report(state.retryReason .. " | Retrying in " .. remaining .. "s")
+            elseif os.clock() >= state.retryAfter then
+                state.retryReason = nil
+                local ok, reason = pcall(function()
+                    if not ensureQueued() then return end
+                    local view = inspectUI()
+                    if game.PlaceId == LOBBY_PLACE then lobbyStep(view) else matchStep(view) end
+                end)
+                if not ok then retry(tostring(reason)) end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+]====]
+
+local run, compileError = loadstring(source)
+if not run then
+    warn("[MistyAuto] " .. tostring(compileError))
+    return
+end
+local saved, saveError = pcall(function()
+    writefile("MistyAuto_worker_v1.lua", source)
+    assert(readfile("MistyAuto_worker_v1.lua") == source, "Worker readback failed")
+    writefile("MistyAuto_enabled_v2.txt", "1")
+end)
+if not saved then
+    warn("[MistyAuto] Cannot save resume files: " .. tostring(saveError))
+    return
+end
+run()
